@@ -1,0 +1,217 @@
+# Apache Fineract on CockroachDB
+
+Runs [Apache Fineract](https://github.com/apache/fineract) 1.16.1, the official release with no
+changes, on CockroachDB, then tests it: one customer end to end, a compatibility sweep against
+PostgreSQL, concurrent load with an exact money check, and node and region failures under that load.
+
+It needs CockroachDB **v26.4 or later**. Earlier versions stop during Fineract's schema migration
+with `ALTER COLUMN TYPE requiring rewrite of on-disk data is currently not supported for columns that are part of an index`
+([cockroachdb/cockroach#47636](https://github.com/cockroachdb/cockroach/issues/47636)), which is why
+the [previous version of this demo](https://github.com/viragtripathi/cockroach-collections/tree/main/scripts/fineract-cockroachdb-demo)
+needed a patched Fineract image. That patch is gone: no changelog edits and no post-start SQL.
+
+The change in one statement: `ALTER TABLE t ALTER COLUMN dt TYPE TIMESTAMP` on an indexed `DATE`
+column fails on v25.4 with that error and runs as an online schema change on v26.4. As a control, the
+same Fineract 1.16.1 against v25.4.13 stops partway through the migration at
+`db/changelog/tenant/parts/0023_use_the_proper_date_or_datetime_type.xml`.
+
+Tested with CockroachDB v26.4.0 and Apache Fineract 1.16.1 on 2026-11-12.
+
+**About the Fineract image.** Apache publishes release images on Docker Hub only up to 1.12.1; newer
+releases ship as a signed binary archive. `fineract-image/Dockerfile` downloads
+`apache-fineract-bin-1.16.1.tar.gz` from Apache, checks its SHA-512 and runs the
+`fineract-provider` jar from it on the Java runtime upstream's own image build uses. Nothing is
+compiled or patched. `run-demo.sh` builds it the first time.
+
+> The cluster runs in insecure mode and Fineract uses its default credentials. This is a demo.
+
+## Quick start
+
+Requirements: Docker or Podman with Compose v2, `curl`, `jq`, Python 3, and a few GB of memory for the containers.
+
+```bash
+./run-demo.sh        # 3-node CockroachDB cluster + load balancer + Fineract
+./e2e-test.sh        # one customer end to end, verified in SQL
+```
+
+The first run downloads the Fineract release archive (about 470 MB) to build the image. The first
+start then applies Fineract's whole schema, 2,086 Liquibase changesets, so give it a while.
+`run-demo.sh` prints how many changesets have been applied as it waits. Later starts only check that
+the schema is current.
+
+| | |
+|---|---|
+| API | `https://localhost:8443/fineract-provider/api/v1` (`mifos` / `password`, header `Fineract-Platform-TenantId: default`) |
+| Swagger UI | `https://localhost:8443/fineract-provider/swagger-ui/index.html` |
+| CockroachDB console | `http://localhost:8081` |
+| SQL | `docker exec -it crdb-1 cockroach sql --insecure` (or port 26258 from the host) |
+| Load balancer stats | `http://localhost:8405/` |
+
+Stop with `./cleanup-demo.sh` (add `--delete-data` to remove the cluster's volumes).
+
+## The tests
+
+**`./e2e-test.sh`** uses only Fineract's REST API: chart of accounts, a client, a savings account with
+two deposits and a withdrawal, a 12-month loan that is approved, disbursed and repaid twice. It then
+reads the same balances straight from CockroachDB and checks that every journal entry's debits equal
+its credits. The figures are identical on CockroachDB and PostgreSQL.
+
+**`./load-test.py`** opens savings accounts and posts deposits from several threads. Each deposit
+carries an `Idempotency-Key`, so an ambiguous failure is retried safely. At the end it compares every
+balance with what was acknowledged and checks the ledger.
+
+**`./chaos-test.sh node crdb-2`** kills a node while that load runs and brings it back.
+
+**`./compat-sweep.py`** calls 236 API operations (read endpoints, every built-in report, every
+scheduler job, runtime DDL through data tables, the batch API, journal entries) and records the
+outcome. Run it against CockroachDB and against the PostgreSQL baseline in `baseline/`, then diff:
+
+```bash
+docker compose -p fineract-baseline -f baseline/docker-compose.postgres.yml up -d
+FINERACT_URL=https://localhost:8444/fineract-provider SKIP_SQL=1 ./e2e-test.sh
+./compat-sweep.py run --url https://localhost:8444/fineract-provider --out results/sweep-postgres.json
+./compat-sweep.py run --url https://localhost:8443/fineract-provider --out results/sweep-cockroachdb.json
+./compat-sweep.py diff results/sweep-postgres.json results/sweep-cockroachdb.json
+```
+
+## Results
+
+### Compatibility
+
+- Schema migration: 22 tenant-store and 2,064 tenant changesets applied with no errors, including at
+  least 23 column type changes. The tenant database ends up with 280 tables, 253 sequences,
+  1,092 indexes and 568 foreign keys.
+- Sweep of 236 operations: **171 pass on both** databases, 49 fail on both (Fineract's behaviour, or
+  report parameters my sweep does not supply; either way not a database difference),
+  **16 fail only on CockroachDB**, none fail only on PostgreSQL.
+- The 16 are 14 reports and 2 scheduler jobs that are inactive by default. Everything on the
+  transaction path behaves the same: clients, savings, loans, accounting, batch API (including atomic
+  rollback), data tables that add, widen, rename and drop columns at runtime.
+
+Running the SQL of all 87 built-in reports directly shows the causes. 17 reports use SQL that
+CockroachDB v26.4 does not accept:
+
+| Reports | SQL | CockroachDB v26.4 | Portable rewrite |
+|---|---|---|---|
+| 11 | `date - timestamp`, `timestamp - date` | `unsupported binary operator: <date> - <timestamp>` | cast the date: `d::timestamp - ts` |
+| 4 (and both jobs) | `string_agg(DISTINCT x, ', ' ORDER BY x)` | syntax error ([#43237](https://github.com/cockroachdb/cockroach/issues/43237)) | `DISTINCT` in a subquery |
+| 1 | `age(date, date)` | `unknown signature` ([#176122](https://github.com/cockroachdb/cockroach/issues/176122)) | `age(a::timestamptz, b::timestamptz)` |
+| 1 | `date($1)` with an untyped parameter | `could not determine data type of placeholder` | `date($1::text)` |
+
+`tools/report-sql-check.py` reproduces this table.
+
+### Concurrency
+
+CockroachDB runs transactions at SERIALIZABLE unless told otherwise. Fineract asks for REPEATABLE
+READ, which CockroachDB upgrades to SERIALIZABLE unless `sql.txn.repeatable_read_isolation.enabled`
+is on. When two requests touch the same account one of them gets SQLSTATE 40001
+(`restart transaction`). Fineract already handles that: Spring maps it to
+`ConcurrencyFailureException`, and Fineract's command retry runs the command again. PostgreSQL
+produces the same error under the same load.
+
+When Fineract's retries are used up, the request comes back as HTTP 409. That happened now and then
+on both databases. A 409 means the command was rolled back, so the client can send it again. The retry count and wait are set through `FINERACT_COMMAND_PROCESSING_RETRY_*` in
+`docker-compose.yml`.
+
+Under 8 concurrent workers every acknowledged deposit was in its account at the end and the ledger
+balanced, in every run.
+
+### Failures
+
+All three runs had deposits flowing from 8 workers into 20 accounts.
+
+| Cluster | Failure | What clients saw | Money |
+|---|---|---|---|
+| 3 nodes | one node killed | deposits kept flowing, with at most a pause of a few seconds | 1,880 acknowledged, all present |
+| 6 nodes in 3 regions, `SURVIVE REGION FAILURE` | the node Fineract was using crashed | a pause of a few seconds, then deposits continued on the remaining nodes | 934 acknowledged, all present |
+| 6 nodes in 3 regions, `SURVIVE REGION FAILURE` | the whole primary region lost | a pause of a few seconds, then deposits continued from the secondary region | 2,247 acknowledged, all present |
+
+In every run the ledger balanced and every balance was consistent with what was acknowledged.
+Between 1 and 4 deposits per run were in flight when the failure hit and ended with an unknown
+outcome (see [Known issues](#known-issues)).
+
+## Multi-region mode
+
+This mode runs Fineract against an existing multi-region cluster on another Docker network. I used
+the one from [cockroach-chaos-demo](https://github.com/viragtripathi/cockroach-chaos-demo)
+(`./run.sh up`, on CockroachDB v26.4 or later): two nodes each in `us-east-1`, `us-west-2` and
+`eu-west-1` on the network `crdb-chaos`, realistic latency between the regions, and a control plane
+on port 8088 that `chaos-test.sh` calls to crash a node or a region. The settings in
+`env/multi-region.env` and `haproxy/multi-region.cfg` match that cluster. For a different one, edit
+both and give `chaos-test.sh` your own `FAIL_CMD` and `RECOVER_CMD`.
+
+```bash
+./run-demo.sh multi-region                                # creates the two databases, starts Fineract
+./multi-region-setup.sh us-east-1 us-west-2 eu-west-1     # primary, secondary, other regions
+./chaos-test.sh node us-east-1a-n1
+./chaos-test.sh region us-east-1
+```
+
+`multi-region-setup.sh` is ten `ALTER DATABASE` statements (primary region, regions, secondary region,
+`SURVIVE REGION FAILURE`). They are online changes: Fineract keeps serving requests and does not
+need a restart.
+
+How this mode is set up, and why:
+
+- **Fineract connects to the region that holds the leases.** Fineract issues many small SQL
+  statements for each API call, so its connections belong next to its data.
+  `haproxy/multi-region.cfg` sends connections to primary-region nodes and uses the secondary region
+  only as a backup.
+- **Failback is one deliberate step.** After a lost region returns, `./failback.sh us-east-1` waits
+  for its nodes and moves the leases of Fineract's databases home in one go, so data and connections
+  are in the same region again. `chaos-test.sh region` calls it.
+- **Connections have a maximum lifetime.** Fineract has no setting for it on tenant pools, so they
+  would stay on the backup region after a failover. `config/hikari.properties` sets it for every pool
+  through `-Dhikaricp.configurationFile`; HikariCP retires a connection only when it is idle.
+- **Optional: `./cache-sequences.sh`** gives the busiest ID sequences a per-node cache. IDs are then
+  not strictly time-ordered across nodes, so read the note in the script first.
+
+## Known issues
+
+Found while testing. None of them is caused by this demo's configuration.
+
+**Fineract, on any database**
+
+1. A commit whose acknowledgement is lost is recorded as failed. When the database connection dies
+   during `COMMIT`, the transaction can be committed while Fineract sees an error. Fineract then
+   overwrites the command record with `ERROR` (`persistFinalErrorResult` in
+   `SynchronousCommandProcessingService`) without checking whether the transaction had marked it
+   processed, and replays that failure for the same `Idempotency-Key`. A client that then sends the
+   request again as new posts it twice. Seen in a node-crash run on 1.16.1: a deposit was in the ledger
+   while its command was stored as HTTP 500, "JPA transaction rolled back during commit". `load-test.py` therefore never resends such a request and
+   reports it as "unknown outcome".
+2. A command can stay "under processing" forever if the error cannot be saved while the database is
+   unreachable. Requests with that `Idempotency-Key` then get HTTP 425 indefinitely.
+3. Tenant connection pools have no maximum lifetime setting (see above).
+4. `GET /glaccounts?searchParam=...` builds `like %$1%` and fails on PostgreSQL too. So do
+   `GET /glaccounts?fetchRunningBalance=true` (`GROUP BY ... DESC`) and `GET /interestratecharts`.
+5. Many built-in reports fail on PostgreSQL as well when run through the API (44 of 87 in my sweep,
+   some of them because the sweep does not supply every parameter).
+
+**CockroachDB v26.4**
+
+The four SQL differences in the table above. All have a one-line rewrite on the Fineract side.
+
+## How it is wired
+
+```
+client ──HTTPS──> Fineract ──JDBC (PostgreSQL driver)──> crdb-lb (HAProxy) ──> CockroachDB nodes
+```
+
+- `fineract-image/`: the Dockerfile that packages the official Fineract 1.16.1 binary release.
+- `docker-compose.yml`: Fineract and `crdb-lb`. Fineract is configured only through environment
+  variables: the PostgreSQL driver, a JDBC URL pointing at `crdb-lb`, and the retry settings.
+- `docker-compose.cluster.yml`: the standalone 3-node cluster and a one-shot container that runs
+  `cockroach init` and creates the databases `fineract_tenants` and `fineract_default`.
+- `haproxy/`: load balancer configs. Health checks use CockroachDB's `/health?ready=1`.
+- `config/hikari.properties`: connection lifetime for every pool.
+- `env/`: the two modes. `lib.sh` loads the mode that `run-demo.sh` was last started with.
+- `baseline/`: the same Fineract 1.16.1 image on PostgreSQL, for the compatibility comparison.
+- `tools/`: `report-sql-check.py` (runs every report's SQL on both databases) and
+  `timeline-summary.py` (summarises a `load-test.py --out` file).
+- `results/`: where the scripts write their output. Not kept in version control.
+
+## License
+
+Apache License 2.0, see [LICENSE](LICENSE). Apache Fineract and CockroachDB are downloaded when you
+run the demo and come under their own licenses.

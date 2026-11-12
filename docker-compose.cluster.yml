@@ -1,0 +1,61 @@
+# A local 3-node CockroachDB cluster for the standalone demo.
+# Used together with docker-compose.yml:
+#   docker compose --env-file env/standalone.env -f docker-compose.yml -f docker-compose.cluster.yml up -d
+# (./run-demo.sh does this for you)
+
+x-crdb: &crdb
+  image: cockroachdb/cockroach:${CRDB_VERSION:-v26.4.0}
+  networks:
+    - crdb
+
+services:
+  crdb-1:
+    <<: *crdb
+    container_name: crdb-1
+    command: start --insecure --join=crdb-1,crdb-2,crdb-3 --advertise-addr=crdb-1 --cache=256MiB --max-sql-memory=256MiB
+    ports:
+      - "${CRDB_SQL_PORT:-26258}:26257"     # SQL
+      - "${CRDB_CONSOLE_PORT:-8081}:8080"   # DB Console
+    volumes:
+      - crdb-1:/cockroach/cockroach-data
+
+  crdb-2:
+    <<: *crdb
+    container_name: crdb-2
+    command: start --insecure --join=crdb-1,crdb-2,crdb-3 --advertise-addr=crdb-2 --cache=256MiB --max-sql-memory=256MiB
+    volumes:
+      - crdb-2:/cockroach/cockroach-data
+
+  crdb-3:
+    <<: *crdb
+    container_name: crdb-3
+    command: start --insecure --join=crdb-1,crdb-2,crdb-3 --advertise-addr=crdb-3 --cache=256MiB --max-sql-memory=256MiB
+    volumes:
+      - crdb-3:/cockroach/cockroach-data
+
+  # Initializes the cluster once and creates Fineract's two databases. That is all the setup there is.
+  crdb-init:
+    <<: *crdb
+    container_name: crdb-init
+    depends_on: [crdb-1, crdb-2, crdb-3]
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        cockroach init --insecure --host=crdb-1 2>&1 | grep -v 'already been initialized' || true
+        until cockroach sql --insecure --host=crdb-1 -e 'SELECT 1' >/dev/null 2>&1; do sleep 1; done
+        cockroach sql --insecure --host=crdb-1 -e 'CREATE DATABASE IF NOT EXISTS fineract_tenants; CREATE DATABASE IF NOT EXISTS fineract_default;'
+
+  crdb-lb:
+    depends_on:
+      crdb-init:
+        condition: service_completed_successfully
+
+  fineract:
+    depends_on:
+      crdb-init:
+        condition: service_completed_successfully
+
+volumes:
+  crdb-1:
+  crdb-2:
+  crdb-3:

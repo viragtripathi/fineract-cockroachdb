@@ -1,0 +1,11 @@
+.demo-mode
+__pycache__/
+*.pyc
+.DS_Store
+# output of the test scripts (includes timings from the machine they ran on)
+results/
+inflight_trace_dump/
+# the blog draft is published on Medium, not from this repository
+blog/
+# reports prepared for upstream projects, submitted through their own trackers
+upstream-reports/

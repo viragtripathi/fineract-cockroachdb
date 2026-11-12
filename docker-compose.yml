@@ -1,0 +1,76 @@
+# Apache Fineract (official release, unmodified) on CockroachDB v26.4+
+#
+# This file starts Fineract and a small HAProxy (crdb-lb) that knows which CockroachDB nodes
+# Fineract should use. The cluster itself comes from one of two places:
+#   standalone    docker-compose.cluster.yml adds a local 3-node cluster   (env/standalone.env)
+#   multi-region  an existing cluster on another docker network            (env/multi-region.env)
+# ./run-demo.sh picks the right combination.
+
+name: fineract-cockroachdb
+
+services:
+  crdb-lb:
+    image: haproxy:lts
+    container_name: fineract-crdb-lb
+    volumes:
+      - ${HAPROXY_CFG}:/usr/local/etc/haproxy/haproxy.cfg:ro
+    ports:
+      - "${LB_STATS_PORT:-8405}:8404"   # HAProxy stats page
+    networks:
+      - crdb
+
+  fineract:
+    # built by ./run-demo.sh from the official Apache binary release (see fineract-image/Dockerfile)
+    image: ${FINERACT_IMAGE:-fineract-release:1.16.1}
+    container_name: fineract
+    depends_on:
+      - crdb-lb
+    ports:
+      - "${FINERACT_PORT:-8443}:8443"
+    tmpfs:
+      - /tmp:rw,nosuid,size=256m
+    volumes:
+      - ./config/hikari.properties:/app/hikari.properties:ro
+    environment:
+      # Tenant-store connection (fineract_tenants)
+      FINERACT_HIKARI_DRIVER_SOURCE_CLASS_NAME: org.postgresql.Driver
+      FINERACT_HIKARI_JDBC_URL: jdbc:postgresql://crdb-lb:26257/fineract_tenants?${CRDB_PARAMS:-sslmode=disable&connectTimeout=3&tcpKeepAlive=true&ApplicationName=fineract}
+      FINERACT_HIKARI_USERNAME: root
+      FINERACT_HIKARI_PASSWORD: ""
+      FINERACT_HIKARI_MINIMUM_IDLE: "3"
+      FINERACT_HIKARI_MAXIMUM_POOL_SIZE: "10"
+      FINERACT_HIKARI_IDLE_TIMEOUT: "60000"
+      FINERACT_HIKARI_CONNECTION_TIMEOUT: "20000"
+      FINERACT_HIKARI_TEST_QUERY: SELECT 1
+      FINERACT_HIKARI_AUTO_COMMIT: "true"
+      # Default tenant database (fineract_default)
+      FINERACT_DEFAULT_TENANTDB_HOSTNAME: crdb-lb
+      FINERACT_DEFAULT_TENANTDB_PORT: "26257"
+      FINERACT_DEFAULT_TENANTDB_NAME: fineract_default
+      FINERACT_DEFAULT_TENANTDB_UID: root
+      FINERACT_DEFAULT_TENANTDB_PWD: ""
+      FINERACT_DEFAULT_TENANTDB_CONN_PARAMS: ${CRDB_PARAMS:-sslmode=disable&connectTimeout=3&tcpKeepAlive=true&ApplicationName=fineract}
+      FINERACT_DEFAULT_TENANTDB_TIMEZONE: Asia/Kolkata
+      FINERACT_DEFAULT_TENANTDB_IDENTIFIER: default
+      FINERACT_DEFAULT_TENANTDB_DESCRIPTION: Default Demo Tenant
+      FINERACT_DEFAULT_MASTER_PASSWORD: fineract
+      # Command retry. Fineract already retries write conflicts (SQLSTATE 40001 surfaces as Spring's
+      # ConcurrencyFailureException); its defaults are 3 attempts waiting 1s then 2s. CockroachDB retries are
+      # cheap, so retry sooner and a few more times.
+      FINERACT_COMMAND_PROCESSING_RETRY_MAX_ATTEMPTS: "${FINERACT_RETRY_MAX_ATTEMPTS:-8}"
+      FINERACT_COMMAND_PROCESSING_RETRY_WAIT_DURATION: "${FINERACT_RETRY_WAIT_DURATION:-50ms}"
+      # Server
+      FINERACT_NODE_ID: "1"
+      FINERACT_SERVER_SSL_ENABLED: "true"
+      FINERACT_MANAGEMENT_ENDPOINT_WEB_EXPOSURE_INCLUDE: health,info,prometheus
+      FINERACT_REMOTE_JOB_MESSAGE_HANDLER_SPRING_EVENTS_ENABLED: "true"
+      FINERACT_INSECURE_HTTP_CLIENT: "true"
+      FINERACT_CONTENT_FILESYSTEM_ROOT_FOLDER: /tmp
+      JAVA_TOOL_OPTIONS: "-Xmx1G -XX:+UseContainerSupport -Dhikaricp.configurationFile=/app/hikari.properties"
+    networks:
+      - crdb
+
+networks:
+  crdb:
+    name: ${CRDB_NETWORK}
+    external: ${CRDB_NETWORK_EXTERNAL:-false}

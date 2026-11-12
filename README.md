@@ -177,16 +177,23 @@ Found while testing. None of them is caused by this demo's configuration.
    overwrites the command record with `ERROR` (`persistFinalErrorResult` in
    `SynchronousCommandProcessingService`) without checking whether the transaction had marked it
    processed, and replays that failure for the same `Idempotency-Key`. A client that then sends the
-   request again as new posts it twice. Seen in a node-crash run on 1.16.1: a deposit was in the ledger
-   while its command was stored as HTTP 500, "JPA transaction rolled back during commit". `load-test.py` therefore never resends such a request and
-   reports it as "unknown outcome".
-2. A command can stay "under processing" forever if the error cannot be saved while the database is
-   unreachable. Requests with that `Idempotency-Key` then get HTTP 425 indefinitely.
-3. Tenant connection pools have no maximum lifetime setting (see above).
-4. `GET /glaccounts?searchParam=...` builds `like %$1%` and fails on PostgreSQL too. So do
-   `GET /glaccounts?fetchRunningBalance=true` (`GROUP BY ... DESC`) and `GET /interestratecharts`.
-5. Many built-in reports fail on PostgreSQL as well when run through the API (44 of 87 in my sweep,
-   some of them because the sweep does not supply every parameter).
+   request again as new posts it twice. I reproduced this on PostgreSQL by losing the
+   acknowledgement of a single `COMMIT`, and saw it in a CockroachDB node-crash run. `load-test.py`
+   therefore never resends such a request and reports it as "unknown outcome".
+   Upstream: report prepared, not filed yet.
+2. A command can stay "under processing" forever when the acknowledgement of its first insert is
+   lost, or when the error cannot be saved while the database is unreachable. Requests with that
+   `Idempotency-Key` then get HTTP 425 indefinitely. Upstream: report prepared, not filed yet.
+3. Tenant connection pools have no maximum lifetime setting (see above). Upstream: report prepared,
+   not filed yet.
+4. Three endpoints return HTTP 500 on PostgreSQL too: `GET /glaccounts?searchParam=...`
+   ([FINERACT-2948](https://issues.apache.org/jira/browse/FINERACT-2948)),
+   `GET /glaccounts?fetchRunningBalance=true` (`GROUP BY ... DESC`) and `GET /interestratecharts`
+   without `productId`. Upstream reports for the last two are prepared, not filed yet.
+5. Built-in reports: 22 loan reports fail on PostgreSQL because of their currency filter, and a few
+   others for their own reasons
+   ([FINERACT-2976](https://issues.apache.org/jira/browse/FINERACT-2976)). My sweep counts those as
+   failing on both databases.
 
 **CockroachDB v26.4**
 

@@ -180,20 +180,25 @@ Found while testing. None of them is caused by this demo's configuration.
    request again as new posts it twice. I reproduced this on PostgreSQL by losing the
    acknowledgement of a single `COMMIT`, and saw it in a CockroachDB node-crash run. `load-test.py`
    therefore never resends such a request and reports it as "unknown outcome".
-   Upstream: report prepared, not filed yet.
+   Reported as [FINERACT-3230](https://issues.apache.org/jira/browse/FINERACT-3230).
 2. A command can stay "under processing" forever when the acknowledgement of its first insert is
    lost, or when the error cannot be saved while the database is unreachable. Requests with that
-   `Idempotency-Key` then get HTTP 425 indefinitely. Upstream: report prepared, not filed yet.
-3. Tenant connection pools have no maximum lifetime setting (see above). Upstream: report prepared,
-   not filed yet.
+   `Idempotency-Key` then get HTTP 425 indefinitely. Reported as
+   [FINERACT-3231](https://issues.apache.org/jira/browse/FINERACT-3231).
+3. Tenant connection pools have no maximum lifetime setting (see above). Requested in
+   [FINERACT-3235](https://issues.apache.org/jira/browse/FINERACT-3235).
 4. Three endpoints return HTTP 500 on PostgreSQL too: `GET /glaccounts?searchParam=...`
    ([FINERACT-2948](https://issues.apache.org/jira/browse/FINERACT-2948)),
-   `GET /glaccounts?fetchRunningBalance=true` (`GROUP BY ... DESC`) and `GET /interestratecharts`
-   without `productId`. Upstream reports for the last two are prepared, not filed yet.
+   `GET /glaccounts?fetchRunningBalance=true` (`GROUP BY ... DESC`,
+   [FINERACT-3232](https://issues.apache.org/jira/browse/FINERACT-3232)) and `GET /interestratecharts` without `productId`
+   ([FINERACT-3233](https://issues.apache.org/jira/browse/FINERACT-3233)).
 5. Built-in reports: 22 loan reports fail on PostgreSQL because of their currency filter, and a few
    others for their own reasons
    ([FINERACT-2976](https://issues.apache.org/jira/browse/FINERACT-2976)). My sweep counts those as
    failing on both databases.
+6. 27 Liquibase changesets have an `indexExists` or `foreignKeyConstraintExists` precondition that
+   does not name its table, so Liquibase reads the metadata of every table to evaluate each one.
+   Naming the table is proposed in [FINERACT-3234](https://issues.apache.org/jira/browse/FINERACT-3234).
 
 **CockroachDB v26.4**
 

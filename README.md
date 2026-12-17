@@ -141,11 +141,17 @@ on port 8088 that `chaos-test.sh` calls to crash a node or a region. The setting
 both and give `chaos-test.sh` your own `FAIL_CMD` and `RECOVER_CMD`.
 
 ```bash
+curl -X POST localhost:8088/api/cluster/latency -H 'Content-Type: application/json' -d '{"setting":"off"}'
 ./run-demo.sh multi-region                                # creates the two databases, starts Fineract
+curl -X POST localhost:8088/api/cluster/latency -H 'Content-Type: application/json' -d '{"setting":"realistic"}'
 ./multi-region-setup.sh us-east-1 us-west-2 eu-west-1     # primary, secondary, other regions
 ./chaos-test.sh node us-east-1a-n1
 ./chaos-test.sh region us-east-1
 ```
+
+The two `curl` calls switch the latency between the regions off for the first start and back on
+afterwards. The first start is about two thousand schema changes, and each one waits on round
+trips between the regions; do it without the latency. Everything after it runs with the latency on.
 
 `multi-region-setup.sh` is ten `ALTER DATABASE` statements (primary region, regions, secondary region,
 `SURVIVE REGION FAILURE`). They are online changes: Fineract keeps serving requests and does not
@@ -168,7 +174,8 @@ How this mode is set up, and why:
 
 ## Known issues
 
-Found while testing. None of them is caused by this demo's configuration.
+Found while testing. None of them is caused by this demo's configuration. They describe Fineract
+1.16.1, the release the demo runs. "Fixed on develop" means the fix is merged for the next release.
 
 **Fineract, on any database**
 
@@ -180,29 +187,53 @@ Found while testing. None of them is caused by this demo's configuration.
    request again as new posts it twice. I reproduced this on PostgreSQL by losing the
    acknowledgement of a single `COMMIT`, and saw it in a CockroachDB node-crash run. `load-test.py`
    therefore never resends such a request and reports it as "unknown outcome".
-   Reported as [FINERACT-3230](https://issues.apache.org/jira/browse/FINERACT-3230).
+   Reported as [FINERACT-3230](https://issues.apache.org/jira/browse/FINERACT-3230), fixed on develop.
 2. A command can stay "under processing" forever when the acknowledgement of its first insert is
    lost, or when the error cannot be saved while the database is unreachable. Requests with that
    `Idempotency-Key` then get HTTP 425 indefinitely. Reported as
-   [FINERACT-3231](https://issues.apache.org/jira/browse/FINERACT-3231).
+   [FINERACT-3231](https://issues.apache.org/jira/browse/FINERACT-3231), still open.
 3. Tenant connection pools have no maximum lifetime setting (see above). Requested in
-   [FINERACT-3235](https://issues.apache.org/jira/browse/FINERACT-3235).
+   [FINERACT-3235](https://issues.apache.org/jira/browse/FINERACT-3235), fixed on develop
+   (`FINERACT_HIKARI_MAX_LIFETIME`, `FINERACT_HIKARI_KEEPALIVE_TIME`).
 4. Three endpoints return HTTP 500 on PostgreSQL too: `GET /glaccounts?searchParam=...`
-   ([FINERACT-2948](https://issues.apache.org/jira/browse/FINERACT-2948)),
+   ([FINERACT-2948](https://issues.apache.org/jira/browse/FINERACT-2948), fixed on develop),
    `GET /glaccounts?fetchRunningBalance=true` (`GROUP BY ... DESC`,
-   [FINERACT-3232](https://issues.apache.org/jira/browse/FINERACT-3232)) and `GET /interestratecharts` without `productId`
-   ([FINERACT-3233](https://issues.apache.org/jira/browse/FINERACT-3233)).
+   [FINERACT-3232](https://issues.apache.org/jira/browse/FINERACT-3232), fixed on develop by
+   [FINERACT-3041](https://issues.apache.org/jira/browse/FINERACT-3041)) and `GET /interestratecharts` without `productId`
+   ([FINERACT-3233](https://issues.apache.org/jira/browse/FINERACT-3233), fixed on develop).
 5. Built-in reports: 22 loan reports fail on PostgreSQL because of their currency filter, and a few
    others for their own reasons
-   ([FINERACT-2976](https://issues.apache.org/jira/browse/FINERACT-2976)). My sweep counts those as
-   failing on both databases.
+   ([FINERACT-2976](https://issues.apache.org/jira/browse/FINERACT-2976), partly fixed on develop).
+   My sweep counts those as failing on both databases.
 6. 27 Liquibase changesets have an `indexExists` or `foreignKeyConstraintExists` precondition that
    does not name its table, so Liquibase reads the metadata of every table to evaluate each one.
-   Naming the table is proposed in [FINERACT-3234](https://issues.apache.org/jira/browse/FINERACT-3234).
+   Reported as [FINERACT-3234](https://issues.apache.org/jira/browse/FINERACT-3234), fixed on develop
+   by my pull requests [#7029](https://github.com/apache/fineract/pull/7029) and
+   [#7051](https://github.com/apache/fineract/pull/7051). 1.16.1 still has all 27.
 
 **CockroachDB v26.4**
 
-The four SQL differences in the table above. All have a one-line rewrite on the Fineract side.
+1. The four SQL differences in the table above. All have a one-line rewrite on the Fineract side.
+   For `string_agg(DISTINCT ...)` the rewrite is proposed upstream: the `DISTINCT` is not needed
+   there, and [#7429](https://github.com/apache/fineract/pull/7429) removes it.
+2. Liquibase identifies CockroachDB as `cockroachdb`, not `postgresql`, so the six statements that
+   Fineract's changelogs mark `dbms="postgresql"` do not run. Four of them set a default and
+   `NOT NULL`: on CockroachDB the column `submitted_on_date` of `m_wc_loan_period_payment_rate_change`
+   and of `m_wc_loan_near_breach_action` (working capital loans) is nullable and has no default.
+   The other two update existing rows: the tenant's connection parameters, which the demo sets
+   itself, and a configuration value that a new installation still has at its default.
+   [#7429](https://github.com/apache/fineract/pull/7429) adds the default for CockroachDB.
+3. A first start that was interrupted cannot be continued. CockroachDB does not roll back the
+   schema changes of a half-finished changeset the way PostgreSQL does, so that changeset fails when
+   it runs again (`column ... already exists`). Start over with empty databases:
+   `./cleanup-demo.sh --delete-data`, then `./run-demo.sh`.
+4. A data table with a JSON column can be created but not read. In CockroachDB `JSON` is another
+   name for `JSONB`, the column comes back as `jsonb`, and Fineract's data table code does not know
+   that type name: `GET /datatables/{name}` answers HTTP 503. The other column types are fine.
+   [#7429](https://github.com/apache/fineract/pull/7429) teaches it the name.
+
+I reported the `string_agg` rewrite of item 1 together with items 2 and 4 as
+[FINERACT-3609](https://issues.apache.org/jira/browse/FINERACT-3609); the pull request is open.
 
 ## How it is wired
 

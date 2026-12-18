@@ -15,7 +15,13 @@ column fails on v25.4 with that error and runs as an online schema change on v26
 same Fineract 1.16.1 against v25.4.13 stops partway through the migration at
 `db/changelog/tenant/parts/0023_use_the_proper_date_or_datetime_type.xml`.
 
-Tested with CockroachDB v26.4.0 and Apache Fineract 1.16.1 on 2026-11-12.
+Use v26.4.3 or a later patch release. It fixes how a sequence is looked up by name
+([cockroachdb/cockroach#176213](https://github.com/cockroachdb/cockroach/issues/176213)), which
+Fineract's batch jobs do on every `nextval` call.
+
+Tested with CockroachDB v26.4.3 and Apache Fineract 1.16.1 on 2026-12-17: the schema migration, the
+end-to-end test, the compatibility sweep and a node failure under load, all on the standalone
+cluster. The multi-region mode last ran on v26.4.2, the region failure test on v26.4.0.
 
 **About the Fineract image.** Apache publishes release images on Docker Hub only up to 1.12.1; newer
 releases ship as a signed binary archive. `fineract-image/Dockerfile` downloads
@@ -93,12 +99,13 @@ CockroachDB v26.4 does not accept:
 
 | Reports | SQL | CockroachDB v26.4 | Portable rewrite |
 |---|---|---|---|
-| 11 | `date - timestamp`, `timestamp - date` | `unsupported binary operator: <date> - <timestamp>` | cast the date: `d::timestamp - ts` |
+| 11 | `date - timestamp`, `timestamp - date` | `unsupported binary operator: <date> - <timestamp>` ([#88570](https://github.com/cockroachdb/cockroach/issues/88570)) | cast the date: `d::timestamp - ts` |
 | 4 (and both jobs) | `string_agg(DISTINCT x, ', ' ORDER BY x)` | syntax error ([#43237](https://github.com/cockroachdb/cockroach/issues/43237)) | `DISTINCT` in a subquery |
 | 1 | `age(date, date)` | `unknown signature` ([#176122](https://github.com/cockroachdb/cockroach/issues/176122)) | `age(a::timestamptz, b::timestamptz)` |
-| 1 | `date($1)` with an untyped parameter | `could not determine data type of placeholder` | `date($1::text)` |
+| 1 | `date($1)` with an untyped parameter | `could not determine data type of placeholder` ([#41558](https://github.com/cockroachdb/cockroach/issues/41558)) | `date($1::text)` |
 
-`tools/report-sql-check.py` reproduces this table.
+`tools/report-sql-check.py` reproduces the first three rows. The fourth shows only through the API,
+where Fineract sends the parameter as a placeholder (`GeneralLedgerReport Table` in the sweep).
 
 ### Concurrency
 

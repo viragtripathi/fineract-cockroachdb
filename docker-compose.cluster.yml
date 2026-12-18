@@ -4,7 +4,7 @@
 # (./run-demo.sh does this for you)
 
 x-crdb: &crdb
-  image: cockroachdb/cockroach:${CRDB_VERSION:-v26.4.0}
+  image: cockroachdb/cockroach:${CRDB_VERSION:-v26.4.3}
   networks:
     - crdb
 

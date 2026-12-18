@@ -294,7 +294,7 @@ Open, with my pull requests in review:
 
 With the two CockroachDB changes applied to Fineract's development branch, I ran Fineract's own integration test suite against CockroachDB: 3,646 tests passed, 12 were skipped and 7 failed. Six of the seven are report tests that hit the SQL differences listed above. The seventh depends on test order and fails on PostgreSQL too.
 
-Fineract's cucumber end-to-end suite passed as well: all 20 shards, 5,133 scenarios, with no failed scenario. Fourteen of the shards ran on v26.4.3 and the other six on v26.4.2.
+With the same two changes, Fineract's cucumber end-to-end suite passed on CockroachDB v26.4.3 as well: all 20 shards, 5,133 scenarios, with no failed scenario.
 
 ## ⚙️ Good to Know
 

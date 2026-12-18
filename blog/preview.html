@@ -1,0 +1,186 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><title>🚀 Apache Fineract on CockroachDB, No Workarounds This Time: Architecture, Tests and a Region Failure</title><style>
+body { margin: 0; background: #fff; color: #242424; }
+main { max-width: 700px; margin: 48px auto 96px; padding: 0 24px;
+       font: 20px/1.6 Charter, 'Iowan Old Style', Georgia, serif; }
+h1, h2, h3 { font-family: -apple-system, 'Helvetica Neue', Arial, sans-serif; letter-spacing: -0.015em; }
+h1 { font-size: 40px; line-height: 1.2; margin: 0 0 12px; }
+h2 { font-size: 26px; line-height: 1.25; margin: 56px 0 8px; }
+h3 { font-size: 20px; margin: 36px 0 4px; }
+p { margin: 20px 0; }
+p.subtitle { font: 22px/1.4 -apple-system, 'Helvetica Neue', Arial, sans-serif; color: #6b6b6b; margin: 0 0 32px; }
+ul { margin: 20px 0; padding-left: 30px; }
+li { margin: 10px 0; }
+a { color: inherit; }
+code { font: 0.78em/1.4 Menlo, Consolas, monospace; background: #f2f2f2; padding: 2px 4px; border-radius: 3px; }
+pre { background: #f9f9f9; border: 1px solid #e5e5e5; border-radius: 4px; padding: 20px; overflow-x: auto; margin: 28px 0; }
+pre code { background: none; padding: 0; font-size: 14px; line-height: 1.5; }
+figure { margin: 36px 0; }
+figure img { width: 100%; display: block; border-radius: 2px; }
+figcaption { font: 14px/1.4 -apple-system, 'Helvetica Neue', Arial, sans-serif; color: #6b6b6b; text-align: center; margin-top: 10px; }
+</style></head>
+<body><main>
+<h1>🚀 Apache Fineract on CockroachDB, No Workarounds This Time: Architecture, Tests and a Region Failure</h1>
+<p class="subtitle">The official Fineract 1.16.1 release on CockroachDB v26.4: how it is wired, what I tested, and what happened when I took a region away.</p>
+<figure><img src="images/cover.png" alt="Core banking on distributed SQL: Apache Fineract 1.16.1 on CockroachDB v26.4"></figure>
+<p>In June 2025 I wrote about <a href="https://medium.com/@virag.tripathi/how-to-run-apache-fineract-with-cockroachdb-using-docker-a-modern-core-banking-stack-d246760afe0e">running Apache Fineract on CockroachDB with Docker</a>. It worked, but it needed two workarounds: a patched Fineract image with one Liquibase changelog commented out, and a script that fixed the tenant connection after startup.</p>
+<p>Both are gone.</p>
+<p>CockroachDB v26.4 can change the type of an indexed column as an online schema change, and that was the one thing Fineract's schema migration was waiting for. So this time I took the official Fineract 1.16.1 release, changed nothing in it, and asked more of it than "does it start?".</p>
+<p>Does a core banking system keep its books straight on a distributed database while nodes, and then a whole region, go away?</p>
+<p>Below is how it is wired, what I tested, what did not work, and what I ended up sending upstream to Apache Fineract.</p>
+<h2>🌐 Why CockroachDB for Core Banking</h2>
+<p><a href="https://fineract.apache.org/">Apache Fineract</a> is the open-source core banking platform behind Mifos: clients, savings, loans and a double-entry general ledger behind a REST API. It runs on MariaDB, MySQL or PostgreSQL, which means one primary database server plus whatever replication and failover you build around it.</p>
+<p>CockroachDB takes that part over:</p>
+<ul><li><strong>PostgreSQL wire protocol</strong> — Fineract connects with the standard PostgreSQL JDBC driver, with no CockroachDB-specific code</li><li><strong>Replication built in</strong> — a write goes to a majority of replicas before it is acknowledged</li><li><strong>SERIALIZABLE by default</strong> — the strictest isolation level, on every transaction</li><li><strong>Multi-region in SQL</strong> — where the data lives and which failure it survives are <code>ALTER DATABASE</code> statements</li><li><strong>Online schema changes</strong> — column types, indexes and constraints change while the database keeps serving requests</li></ul>
+<h2>🔓 What Changed in v26.4</h2>
+<p>Fineract builds its schema with Liquibase. One of its changelogs changes the type of date columns, and some of those columns are part of an index. Reduced to three statements:</p>
+<pre><code>CREATE TABLE t (id INT8 PRIMARY KEY, dt DATE);
+CREATE INDEX ON t (dt);
+ALTER TABLE t ALTER COLUMN dt TYPE TIMESTAMP;</code></pre>
+<p>On v25.4 the last line fails with <code>ALTER COLUMN TYPE requiring rewrite of on-disk data is currently not supported for columns that are part of an index</code> (<a href="https://github.com/cockroachdb/cockroach/issues/47636">cockroachdb/cockroach#47636</a>). On v26.4 it runs as an online schema change.</p>
+<p>To be sure the version makes the difference, I ran the same Fineract 1.16.1 against v25.4.13. It stops partway through the migration at <code>0023_use_the_proper_date_or_datetime_type.xml</code>, the changelog my 2025 image had commented out.</p>
+<p>What that removes from the demo:</p>
+<ul><li><strong>No patched image</strong> — the official Fineract 1.16.1 release runs as is</li><li><strong>No commented-out changelog</strong> — <code>0023_use_the_proper_date_or_datetime_type.xml</code> applies on its own</li><li><strong>No post-start script</strong> — the tenant connection comes from environment variables</li></ul>
+<h2>🏗️ The Architecture</h2>
+<figure><img src="images/architecture-standalone.gif" alt="Standalone demo: client, Apache Fineract, HAProxy and a three-node CockroachDB cluster"><figcaption>A write goes from the client through Fineract and HAProxy to one node, and commits when a majority of the three replicas has it.</figcaption></figure>
+<p>The standalone mode is three pieces on one Docker network, and a PostgreSQL baseline that I start next to it when I want to compare:</p>
+<ul><li><strong>Apache Fineract 1.16.1</strong> — one instance that serves the REST API over HTTPS on port 8443</li><li><strong>HAProxy</strong> — the one address Fineract's JDBC URL points to</li><li><strong>CockroachDB v26.4.3</strong> — three nodes; every range has three replicas, and a write needs two of them</li><li><strong>PostgreSQL baseline</strong> — the same Fineract image on PostgreSQL 17</li></ul>
+<p><strong>The Fineract image.</strong> Apache publishes release images on Docker Hub only up to 1.12.1; newer releases ship as a signed binary archive. The demo's Dockerfile downloads <code>apache-fineract-bin-1.16.1.tar.gz</code> from Apache, checks its SHA-512 and runs the <code>fineract-provider</code> jar from it on the Java runtime that Fineract's own image build uses. Nothing is compiled and nothing is patched.</p>
+<p><strong>Configuration.</strong> Fineract is configured only through environment variables. These are the ones that matter for CockroachDB:</p>
+<pre><code>environment:
+  FINERACT_HIKARI_DRIVER_SOURCE_CLASS_NAME: org.postgresql.Driver
+  FINERACT_HIKARI_JDBC_URL: jdbc:postgresql://crdb-lb:26257/fineract_tenants?sslmode=disable&amp;connectTimeout=3&amp;tcpKeepAlive=true&amp;ApplicationName=fineract
+  FINERACT_HIKARI_USERNAME: root
+  FINERACT_DEFAULT_TENANTDB_HOSTNAME: crdb-lb
+  FINERACT_DEFAULT_TENANTDB_PORT: &quot;26257&quot;
+  FINERACT_DEFAULT_TENANTDB_NAME: fineract_default
+  FINERACT_COMMAND_PROCESSING_RETRY_MAX_ATTEMPTS: &quot;8&quot;
+  FINERACT_COMMAND_PROCESSING_RETRY_WAIT_DURATION: 50ms</code></pre>
+<p><strong>Two databases.</strong> <code>fineract_tenants</code> is the tenant registry: which tenants exist and how to reach their data. <code>fineract_default</code> holds the data of the tenant <code>default</code>. On the first start Fineract applies its whole schema to both: 2,086 Liquibase changesets, at least 23 of them column type changes, with no errors. The tenant database ends up with 280 tables, 253 sequences, 1,092 indexes and 568 foreign keys.</p>
+<p><strong>The load balancer.</strong> HAProxy checks each node through CockroachDB's own readiness endpoint, <code>/health?ready=1</code>. A node that is draining for maintenance reports "not ready", so it stops getting new connections before it goes down.</p>
+<h2>🐳 Try the Demo</h2>
+<p>You need Docker or Podman with Compose v2, <code>curl</code>, <code>jq</code> and Python 3.</p>
+<pre><code>git clone https://github.com/viragtripathi/fineract-cockroachdb.git
+cd fineract-cockroachdb
+./run-demo.sh
+./e2e-test.sh</code></pre>
+<p>The first run downloads the Fineract release archive and builds the image. The first start then applies the whole schema, so give it a while. The script prints how many changesets are done.</p>
+<p>What you get:</p>
+<ul><li><strong>Fineract API</strong> — <code>https://localhost:8443/fineract-provider/api/v1</code> (user <code>mifos</code>, password <code>password</code>, header <code>Fineract-Platform-TenantId: default</code>)</li><li><strong>Swagger UI</strong> — <code>https://localhost:8443/fineract-provider/swagger-ui/index.html</code></li><li><strong>CockroachDB console</strong> — <code>http://localhost:8081</code></li><li><strong>SQL shell</strong> — <code>docker exec -it crdb-1 cockroach sql --insecure</code></li></ul>
+<p>Details and instructions:<br>👉 GitHub: <a href="https://github.com/viragtripathi/fineract-cockroachdb">viragtripathi/fineract-cockroachdb</a></p>
+<h2>✅ Sample API Calls</h2>
+<h3>Authenticate</h3>
+<pre><code>curl -k -X POST https://localhost:8443/fineract-provider/api/v1/authentication \
+  -H &quot;Content-Type: application/json&quot; \
+  -H &quot;Fineract-Platform-TenantId: default&quot; \
+  -d &#x27;{
+    &quot;username&quot;: &quot;mifos&quot;,
+    &quot;password&quot;: &quot;password&quot;
+  }&#x27;</code></pre>
+<h3>Create a Client</h3>
+<pre><code>TODAY=&quot;$(date &#x27;+%d %B %Y&#x27;)&quot;
+curl -k -X POST https://localhost:8443/fineract-provider/api/v1/clients \
+  -H &quot;Content-Type: application/json&quot; \
+  -H &quot;Fineract-Platform-TenantId: default&quot; \
+  -H &quot;Authorization: Basic bWlmb3M6cGFzc3dvcmQ=&quot; \
+  -d &quot;{
+    \&quot;officeId\&quot;: 1,
+    \&quot;firstname\&quot;: \&quot;Grace\&quot;,
+    \&quot;lastname\&quot;: \&quot;Hopper\&quot;,
+    \&quot;legalFormId\&quot;: 1,
+    \&quot;active\&quot;: true,
+    \&quot;activationDate\&quot;: \&quot;$TODAY\&quot;,
+    \&quot;dateFormat\&quot;: \&quot;dd MMMM yyyy\&quot;,
+    \&quot;locale\&quot;: \&quot;en\&quot;
+  }&quot;</code></pre>
+<h3>Deposit With an Idempotency Key</h3>
+<p><code>e2e-test.sh</code> leaves a savings account with id 1. This deposit carries an <code>Idempotency-Key</code>:</p>
+<pre><code>TODAY=&quot;$(date &#x27;+%d %B %Y&#x27;)&quot;
+curl -k -i -X POST &quot;https://localhost:8443/fineract-provider/api/v1/savingsaccounts/1/transactions?command=deposit&quot; \
+  -H &quot;Content-Type: application/json&quot; \
+  -H &quot;Fineract-Platform-TenantId: default&quot; \
+  -H &quot;Authorization: Basic bWlmb3M6cGFzc3dvcmQ=&quot; \
+  -H &quot;Idempotency-Key: deposit-0001&quot; \
+  -d &quot;{
+    \&quot;transactionDate\&quot;: \&quot;$TODAY\&quot;,
+    \&quot;transactionAmount\&quot;: 250,
+    \&quot;paymentTypeId\&quot;: 1,
+    \&quot;dateFormat\&quot;: \&quot;dd MMMM yyyy\&quot;,
+    \&quot;locale\&quot;: \&quot;en\&quot;
+  }&quot;</code></pre>
+<p>Send it a second time with the same key. Fineract answers with the stored result of the first call and adds the header <code>x-served-from-cache: true</code>, and the balance moves once. A client can therefore retry after a timeout without posting the money twice, and the failure tests further down depend on that.</p>
+<h2>📒 One Customer, End to End</h2>
+<p><code>e2e-test.sh</code> uses only the REST API: a chart of accounts, a client, a savings account with two deposits and a withdrawal, and a 12-month loan that is approved, disbursed and repaid twice. Then it reads the same balances straight from CockroachDB and checks that the debits of every journal entry equal its credits. The end of its output:</p>
+<pre><code>== 5. The same facts, read straight from CockroachDB
+   ok  savings balance matches API (5500.250000)
+   ok  loan outstanding matches API (8415.140000)
+
+== 6. The books balance (debits = credits)
+   gl_code  |          name           |    debits    |   credits
+------------+-------------------------+--------------+---------------
+  CRDB-1000 | Cash and Bank           |  8027.480000 | 10750.250000
+  CRDB-1100 | Loan Portfolio          | 10000.000000 |  1584.860000
+  CRDB-2000 | Savings Deposits        |   750.250000 |  6250.500000
+  CRDB-4000 | Interest and Fee Income |            0 |   192.120000
+(4 rows)
+   ok  14 journal entries, debits - credits = 0.000000
+
+== PASSED</code></pre>
+<p>The same script against the same Fineract image on PostgreSQL gives the same figures.</p>
+<h2>🧪 236 Operations, Compared With PostgreSQL</h2>
+<p>One customer does not say much about compatibility. So I ran the same Fineract image on PostgreSQL next to it and sent both the same 236 API operations: read endpoints, every built-in report, every scheduler job, the batch API, journal entries, and data tables that add, widen, rename and drop columns at runtime.</p>
+<ul><li><strong>171</strong> — pass on both</li><li><strong>49</strong> — fail on both, so not a database difference</li><li><strong>16</strong> — fail only on CockroachDB: 14 reports and 2 scheduler jobs that are inactive by default</li><li><strong>0</strong> — fail only on PostgreSQL</li></ul>
+<p>Everything on the transaction path behaves the same: clients, savings, loans, accounting, and the batch API including its atomic rollback.</p>
+<p>The 16 come down to four pieces of SQL that CockroachDB v26.4 does not accept yet. Running the SQL of all 87 built-in reports directly shows 17 reports that use one of them:</p>
+<ul><li><strong><code>date - timestamp</code></strong> — 11 reports; casting the date (<code>d::timestamp - ts</code>) works on both databases (<a href="https://github.com/cockroachdb/cockroach/issues/88570">#88570</a>)</li><li><strong><code>string_agg(DISTINCT x, &#x27;, &#x27; ORDER BY x)</code></strong> — 4 reports and both jobs; the <code>DISTINCT</code> is not needed there (<a href="https://github.com/cockroachdb/cockroach/issues/43237">#43237</a>)</li><li><strong><code>age(date, date)</code></strong> — 1 report; <code>age(a::timestamptz, b::timestamptz)</code> works on both (<a href="https://github.com/cockroachdb/cockroach/issues/176122">#176122</a>)</li><li><strong><code>date($1)</code> with an untyped parameter</strong> — 1 report; <code>date($1::text)</code> works on both (<a href="https://github.com/cockroachdb/cockroach/issues/41558">#41558</a>)</li></ul>
+<h2>🔁 When Two Requests Touch the Same Account</h2>
+<p>CockroachDB runs every transaction at SERIALIZABLE. Fineract asks for REPEATABLE READ, and CockroachDB upgrades that to SERIALIZABLE. When two requests change the same account at the same moment, one of them gets SQLSTATE 40001, <code>restart transaction</code>.</p>
+<p>Fineract already handles that:</p>
+<ul><li><strong>Spring maps it</strong> — 40001 becomes a <code>ConcurrencyFailureException</code></li><li><strong>Fineract retries</strong> — its command retry runs the whole command again</li><li><strong>The client can retry too</strong> — when the retries are used up the request comes back as HTTP 409, which means it was rolled back and is safe to send again</li></ul>
+<p>PostgreSQL produces the same error under the same load, so none of this is new to Fineract. All the demo does is tune the retry (more attempts, a shorter wait) through the two <code>FINERACT_COMMAND_PROCESSING_RETRY_*</code> variables shown above.</p>
+<p><code>load-test.py</code> checks it with money. Eight threads open savings accounts and post deposits, each with its own <code>Idempotency-Key</code>. At the end it compares every balance with what Fineract acknowledged and checks the ledger. In every run each acknowledged deposit was in its account and the ledger balanced.</p>
+<h2>🌍 The Multi-Region Architecture</h2>
+<figure><img src="images/architecture-multi-region.png" alt="Multi-region mode: Fineract and a region-aware HAProxy in front of six nodes in three regions"><figcaption>Fineract's connections go to the primary region. The secondary region is the backup, and the third region keeps a majority alive when either of the others is lost.</figcaption></figure>
+<p>For the multi-region mode I pointed the same Fineract at a six-node cluster in three regions, <code>us-east-1</code>, <code>us-west-2</code> and <code>eu-west-1</code>, with realistic network latency between them. The cluster comes from my <a href="https://github.com/viragtripathi/cockroach-chaos-demo">cockroach-chaos-demo</a>, which can also crash a node or a region on request.</p>
+<p>Turning Fineract's databases into multi-region databases is SQL, run while Fineract is serving requests:</p>
+<pre><code>ALTER DATABASE fineract_default SET PRIMARY REGION &quot;us-east-1&quot;;
+ALTER DATABASE fineract_default ADD REGION &quot;us-west-2&quot;;
+ALTER DATABASE fineract_default ADD REGION &quot;eu-west-1&quot;;
+ALTER DATABASE fineract_default SET SECONDARY REGION &quot;us-west-2&quot;;
+ALTER DATABASE fineract_default SURVIVE REGION FAILURE;</code></pre>
+<p>The same five statements go to <code>fineract_tenants</code>. Fineract does not restart and nothing in the application changes.</p>
+<p>How this mode is set up, and why:</p>
+<ul><li><strong>Fineract connects to the region that holds the leases</strong> — Fineract issues many small SQL statements for each API call, so its connections belong next to its data. HAProxy sends every connection to the primary region and keeps the secondary region as a backup</li><li><strong>Connections have a maximum lifetime</strong> — otherwise the pool would stay on the backup region long after the primary region is back. HikariCP retires a connection only when it is idle, never in the middle of a transaction</li><li><strong>Failback is one deliberate step</strong> — after a lost region returns, <code>./failback.sh us-east-1</code> waits for its nodes and moves the leases of Fineract's databases home, so data and connections are in the same region again</li></ul>
+<p>The region-aware part of the HAProxy configuration, shortened:</p>
+<pre><code>listen cockroachdb
+  bind *:26257
+  option httpchk GET /health?ready=1
+  option allbackups
+  default-server check port 8080 fall 2 rise 3 on-marked-down shutdown-sessions
+  server us-east-1a-n1 us-east-1a-n1:26257
+  server us-east-1b-n2 us-east-1b-n2:26257
+  server us-west-2a-n1 us-west-2a-n1:26257 backup
+  server us-west-2b-n2 us-west-2b-n2:26257 backup</code></pre>
+<h2>💥 Breaking It on Purpose</h2>
+<figure><img src="images/region-failover.gif" alt="Region failure and failback: the leases and Fineract&#x27;s connections move to the secondary region and back"><figcaption>The primary region goes away, the leases and the connections move to the secondary region, and failback brings both home.</figcaption></figure>
+<p>I ran three experiments, each with deposits flowing from eight workers into 20 accounts:</p>
+<ul><li><strong>One node of three killed</strong> — deposits kept flowing, with at most a short pause</li><li><strong>The node Fineract was using crashed</strong> — a short pause, then deposits continued on the remaining nodes</li><li><strong>The whole primary region lost</strong> — a short pause, then deposits continued from the secondary region</li></ul>
+<p>I changed no configuration during any of them. CockroachDB moved the leases to surviving replicas, HAProxy's health checks took the dead nodes out, and Fineract's pool opened new connections.</p>
+<p>Then the money check. In every run:</p>
+<ul><li><strong>Every acknowledged deposit was there</strong> — each balance was consistent with what Fineract had acknowledged</li><li><strong>The ledger balanced</strong> — debits equalled credits across all journal entries</li></ul>
+<p>One thing did not come out clean. Between one and four deposits per run were in flight at the instant of the failure and ended with an outcome the client could not determine. The cause is in Fineract's command handling, on any database: when a connection dies during <code>COMMIT</code>, the transaction can be committed while Fineract records the command as failed. I reproduced it on PostgreSQL by dropping the acknowledgement of a single <code>COMMIT</code> and reported it as <a href="https://issues.apache.org/jira/browse/FINERACT-3230">FINERACT-3230</a>. It is fixed for the next Fineract release.</p>
+<h2>🤝 What Went Upstream</h2>
+<p>Testing like this turned up problems in Fineract itself, most of them on any database. I did not want to hide them behind workarounds in a demo, so I reported them in Apache's JIRA and sent pull requests where I could.</p>
+<p>Fixed for the next release:</p>
+<ul><li><strong><a href="https://issues.apache.org/jira/browse/FINERACT-3230">FINERACT-3230</a></strong> — a commit whose acknowledgement was lost was recorded as failed</li><li><strong><a href="https://issues.apache.org/jira/browse/FINERACT-3234">FINERACT-3234</a></strong> — 27 Liquibase preconditions did not name their table, so each one read the metadata of every table; fixed by my pull requests <a href="https://github.com/apache/fineract/pull/7029">#7029</a> and <a href="https://github.com/apache/fineract/pull/7051">#7051</a></li><li><strong><a href="https://issues.apache.org/jira/browse/FINERACT-3235">FINERACT-3235</a></strong> — tenant connection pools had no maximum lifetime setting</li><li><strong><a href="https://issues.apache.org/jira/browse/FINERACT-3232">FINERACT-3232</a> and <a href="https://issues.apache.org/jira/browse/FINERACT-3233">FINERACT-3233</a></strong> — two endpoints that returned HTTP 500 on PostgreSQL as well</li></ul>
+<p>Open, with my pull requests in review:</p>
+<ul><li><strong><a href="https://issues.apache.org/jira/browse/FINERACT-3231">FINERACT-3231</a></strong> — a command can stay "under processing" forever after a lost acknowledgement (<a href="https://github.com/apache/fineract/pull/7411">#7411</a>)</li><li><strong><a href="https://issues.apache.org/jira/browse/FINERACT-3600">FINERACT-3600</a></strong> — a migration step added after 1.16.1 uses a PL/pgSQL block that CockroachDB does not accept; the pull request adds a CockroachDB variant (<a href="https://github.com/apache/fineract/pull/7405">#7405</a>)</li><li><strong><a href="https://issues.apache.org/jira/browse/FINERACT-3609">FINERACT-3609</a></strong> — the remaining CockroachDB differences: the <code>DISTINCT</code> that is not needed, two column defaults, and the <code>jsonb</code> type name in data tables (<a href="https://github.com/apache/fineract/pull/7429">#7429</a>)</li></ul>
+<p>With the two CockroachDB changes applied to Fineract's development branch, I ran Fineract's own integration test suite against CockroachDB: 3,646 tests passed, 12 were skipped and 7 failed. Six of the seven are report tests that hit the SQL differences listed above. The seventh depends on test order and fails on PostgreSQL too.</p>
+<p>Fineract's cucumber end-to-end suite passed as well: all 20 shards, 5,133 scenarios, with no failed scenario. Fourteen of the shards ran on v26.4.3 and the other six on v26.4.2.</p>
+<h2>⚙️ Good to Know</h2>
+<ul><li><strong>CockroachDB version</strong> — use v26.4.3 or a later patch release. It fixes how a sequence is looked up by name, which Fineract's batch jobs do on every <code>nextval</code> call (<a href="https://github.com/cockroachdb/cockroach/issues/176213">cockroachdb/cockroach#176213</a>)</li><li><strong>Fineract version</strong> — stay on 1.16.1 for now. The next release needs FINERACT-3600 before it starts on CockroachDB</li><li><strong>Reports</strong> — 17 of the 87 built-in reports need the one-line rewrites listed above</li><li><strong>Skipped statements</strong> — Liquibase identifies CockroachDB as <code>cockroachdb</code>, so the six statements that Fineract marks <code>dbms=&quot;postgresql&quot;</code> do not run. Two columns of the working capital loan tables end up without their default; FINERACT-3609 covers it</li><li><strong>Interrupted first start</strong> — a half-applied changeset cannot be continued, so start over with empty databases: <code>./cleanup-demo.sh --delete-data</code>, then <code>./run-demo.sh</code></li><li><strong>Security</strong> — the demo cluster runs in insecure mode and Fineract uses its default credentials. It is a demo</li><li><strong>What ran on which version</strong> — the migration, the end-to-end test, the comparison with PostgreSQL and the node failure ran on v26.4.3. The multi-region mode last ran on v26.4.2 and the region failure on v26.4.0</li></ul>
+<h2>🧩 Conclusion</h2>
+<p>Apache Fineract on CockroachDB no longer needs a workaround. With v26.4 you get:</p>
+<ul><li>An official core banking release on distributed SQL, unchanged</li><li>The same results as PostgreSQL across the transaction path</li><li>Node and region failures without losing an acknowledged transaction</li></ul>
+<p>Try it now:<br>👉 <a href="https://github.com/viragtripathi/fineract-cockroachdb">https://github.com/viragtripathi/fineract-cockroachdb</a></p>
+<p><em>Tags: Cockroachdb, Apache Fineract, Banking As A Service, Fintech, Cockroachlabs</em></p>
+</main></body></html>
